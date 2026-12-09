@@ -7,8 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
 import androidx.core.content.edit
 import moe.chenxy.oppopods.utils.miuiStrongToast.data.BatteryParams
@@ -25,7 +23,6 @@ object SettingsHeadsetHook : HookContext() {
     private const val FAKE_DEVICE_ID = "01010901"
     private const val FAKE_SUPPORT = "$FAKE_DEVICE_ID,000000000000000010000000"
     private const val PREFS_NAME = "oppopods_milink_state"
-    private const val SETTINGS_REFRESH_INTERVAL_MS = 3_000L
     private val knownOppoAddresses = linkedSetOf<String>()
     private val batteryViews = WeakHashMap<Any, BluetoothDevice>()
     private val headsetFragments = WeakHashMap<Any, Boolean>()
@@ -41,19 +38,6 @@ object SettingsHeadsetHook : HookContext() {
     private var proxySetCommonCommandCalls = 0
     private var proxyGetDeviceConfigCalls = 0
     private var proxyGetCommonConfigCalls = 0
-    private val refreshHandler = Handler(Looper.getMainLooper())
-    private var refreshLoopStarted = false
-    private val refreshRunnable = object : Runnable {
-        override fun run() {
-            if (headsetFragments.keys.any { isOppoFragment(it) }) {
-                requestBluetoothStatus("settings-periodic")
-                refreshHandler.postDelayed(this, SETTINGS_REFRESH_INTERVAL_MS)
-            } else {
-                refreshLoopStarted = false
-                Log.d(TAG, "settings periodic refresh stopped: no active fragment")
-            }
-        }
-    }
 
     override fun onHook() {
         hookActivityEntry()
@@ -64,8 +48,6 @@ object SettingsHeadsetHook : HookContext() {
     }
 
     override fun onHotReloading() {
-        refreshHandler.removeCallbacksAndMessages(null)
-        refreshLoopStarted = false
         statusReceiver?.let { receiver -> runCatching { context?.unregisterReceiver(receiver) } }
         statusReceiver = null
         receiverRegistered = false
@@ -315,7 +297,6 @@ object SettingsHeadsetHook : HookContext() {
                 if (!isOppoFragment(instance)) return@hookAfter
                 instance?.let { headsetFragments[it] = true }
                 requestBluetoothStatus("fragment-create")
-                startPeriodicRefresh()
                 injectFragmentStatus(instance)
             }
         }.onFailure { Log.w(TAG, "hook MiuiHeadsetFragment.onCreateView skipped", it) }
@@ -326,7 +307,6 @@ object SettingsHeadsetHook : HookContext() {
                 if (!isOppoFragment(instance)) return@hookAfter
                 instance?.let { headsetFragments[it] = true }
                 requestBluetoothStatus("service-connected")
-                startPeriodicRefresh()
                 injectFragmentStatus(instance)
             }
         }.onFailure { Log.w(TAG, "hook MiuiHeadsetFragment.onServiceConnected skipped", it) }
@@ -442,14 +422,6 @@ object SettingsHeadsetHook : HookContext() {
             })
         }
         Log.d(TAG, "requested bluetooth status reason=$reason")
-    }
-
-    private fun startPeriodicRefresh() {
-        if (refreshLoopStarted) return
-        refreshLoopStarted = true
-        refreshHandler.removeCallbacks(refreshRunnable)
-        refreshHandler.postDelayed(refreshRunnable, SETTINGS_REFRESH_INTERVAL_MS)
-        Log.d(TAG, "settings periodic refresh started")
     }
 
     private fun updateBatteryViews() {

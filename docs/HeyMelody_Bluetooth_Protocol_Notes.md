@@ -285,10 +285,10 @@ OppoPods 连接后遵循欢律官方初始化流程，先查询耳机支持哪�
   - `BroadcastCodesParser.parse()` 解析 `0x8200` 响应
   - `ConnectedDevicesParser.parse()` 解析 `0x0204` eventCode `0x06`
 - `AppRfcommController.kt`
-  - `connect()` 中连接成功后发 `0x0200` → 收到 `0x8200` 自动发 `0x0205` → 再发 `queryStatus()`
-  - `handlePacket` 中处理 `0x8200`、`0x8205`、`0x0204` eventCode `0x06`
+  - 连接时查询一次状态，收到 `0x8200` 后发送 `0x0205` 订阅支持的事件
 - `RfcommController.kt`
-  - 同样的注册流程和响应处理
+  - 每次打开 RFCOMM 连接时查询通知能力、订阅事件并读取初始状态，包括控制操作触发的重连
+- 两条连接路径后续都通过 `0x0204` eventCode `0x01` 更新电量。详情页打开或手动刷新时仍可按需查询
 
 ### MiLink 卡片空间音频入口
 

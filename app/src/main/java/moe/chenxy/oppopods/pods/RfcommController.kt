@@ -15,12 +15,12 @@ import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
 import moe.chenxy.oppopods.BuildConfig
 import moe.chenxy.oppopods.utils.MediaControl
 import moe.chenxy.oppopods.utils.SystemApisUtils
@@ -39,7 +39,6 @@ import java.util.concurrent.Executor
 @SuppressLint("MissingPermission", "StaticFieldLeak")
 object RfcommController {
     private const val TAG = "OppoPods-RfcommController"
-    private const val BATTERY_POLL_INTERVAL_MS = 30_000L
 
     // Basic Objects
     private val rfcommLock = Any()
@@ -56,7 +55,8 @@ object RfcommController {
     // response cmd arrives (with timeout) instead of blind fixed delays.
     // CONFLATED keeps only the most recent signal.
     private val productIdResponse = Channel<Unit>(Channel.CONFLATED)
-    private val broadcastCodesResponse = Channel<Unit>(Channel.CONFLATED)
+    private val broadcastCodesResponse = Channel<List<Int>>(Channel.CONFLATED)
+    private var rfcommInitializationJob: Job? = null
 
     // Status
     private var mShowedConnectedToast = false
@@ -65,7 +65,7 @@ object RfcommController {
     @Volatile
     private var isRfcommConnected = false
     private var lastTempBatt = 0
-    lateinit var currentBatteryParams: BatteryParams
+    private var currentBatteryParams: BatteryParams? = null
     private var currentAnc: Int = 1
     private var currentColorId: Int = -1
     private var currentGameMode: Boolean = false
@@ -102,9 +102,6 @@ object RfcommController {
     private var lastKnownCaseBattery: Int = 0
     private var lastKnownCaseCharging: Boolean = false
     private var cachedDeviceName: String = ""
-
-    // Polling job
-    private var batteryPollJob: kotlinx.coroutines.Job? = null
 
     private val broadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(p0: Context?, p1: Intent?) {
@@ -281,10 +278,10 @@ object RfcommController {
             return
         }
 
-        if (!::currentBatteryParams.isInitialized) return
+        val batteryParams = currentBatteryParams ?: return
         MiuiStrongToastUtil.showPodsNotificationByMiuiBt(
             context,
-            currentBatteryParams,
+            batteryParams,
             mDevice,
             notificationSettings,
             isRfcommConnected,
@@ -340,8 +337,7 @@ object RfcommController {
         when (intent.action) {
             OppoPodsAction.ACTION_PODS_UI_INIT -> {
                 Log.i(TAG, "UI Init")
-                if (::currentBatteryParams.isInitialized)
-                    changeUIBatteryStatus(currentBatteryParams)
+                currentBatteryParams?.let(::changeUIBatteryStatus)
                 broadcastResolvedProfile(activeProfile)
                 changeUIAncStatus(currentAnc)
                 changeUIGameModeStatus(currentGameMode)
@@ -432,15 +428,12 @@ object RfcommController {
     }
 
     private fun currentBatterySnapshot(): BatteryParams {
-        return if (::currentBatteryParams.isInitialized) {
-            BatteryParams(
-                currentBatteryParams.left?.copy(),
-                currentBatteryParams.right?.copy(),
-                currentBatteryParams.case?.copy()
-            )
-        } else {
-            BatteryParams()
-        }
+        val batteryParams = currentBatteryParams ?: return BatteryParams()
+        return BatteryParams(
+            batteryParams.left?.copy(),
+            batteryParams.right?.copy(),
+            batteryParams.case?.copy()
+        )
     }
 
     private fun batteryInfoToPodParams(
@@ -668,41 +661,7 @@ object RfcommController {
         isPodConnected = true
         firstBatteryReceived = false
 
-        // Start persistent RFCOMM connection and battery polling
-        CoroutineScope(Dispatchers.IO).launch {
-            if (retryRfcommConnect()) {
-                // Handshake packet has no response; keep only a short pacing delay.
-                sendPacketSafe(OppoPackets.buildHandshake(), "handshake")
-                delay(150.milliseconds)
-                // Query product id: await the 0x8103 response. On a whitelist match
-                // handleOppoPacket rebuilds activeProfile and fires the status
-                // queries itself, so no blind waits are needed here.
-                sendPacketSafe(OppoPackets.buildQueryProductId(), "query product id")
-                val productIdReceived = awaitResponse(productIdResponse, timeoutMs = 2000)
-                // Query earbud color id (official app sends 0x010B after the handshake).
-                sendPacketSafe(OppoPackets.buildQueryColorId(), "query color id")
-                // Query broadcast codes: await the 0x8200 response (its handler subscribes).
-                sendPacketSafe(OppoPackets.buildQueryBroadcastCodes(), "query broadcast codes")
-                awaitResponse(broadcastCodesResponse, timeoutMs = 1500)
-                if (!productIdReceived) {
-                    // Fallback status query when 0x8103 missed/timed out (the handler
-                    // already fires it on a successful match, so avoid double-sending).
-                    delay(150.milliseconds)
-                    sendStatusQueryPackets()
-                }
-            }
-        }
-
-        // Start battery polling
-        batteryPollJob = CoroutineScope(Dispatchers.IO).launch {
-            delay(2.seconds) // Wait for initial connection
-            while (isPodConnected) {
-                delay(BATTERY_POLL_INTERVAL_MS.milliseconds)
-                if (isPodConnected) {
-                    queryStatus(allowReconnect = false)
-                }
-            }
-        }
+        CoroutineScope(Dispatchers.IO).launch { retryRfcommConnect() }
     }
 
     /**
@@ -712,20 +671,38 @@ object RfcommController {
      * 4 tries. If it still fails, later control/query operations reconnect via
      * sendPacketSafe(allowReconnect=true).
      */
-    private suspend fun retryRfcommConnect(): Boolean {
+    private suspend fun retryRfcommConnect() {
         val maxAttempts = 4
         val baseDelayMs = 250L
         for (attempt in 0 until maxAttempts) {
             val reason = if (attempt == 0) "initial connect" else "initial connect retry #$attempt"
-            if (connectRfcomm(reason)) return true
+            if (connectRfcomm(reason)) return
             if (attempt < maxAttempts - 1) delay((baseDelayMs * (1L shl attempt)).milliseconds)
         }
         Log.w(TAG, "Initial RFCOMM connect failed after $maxAttempts attempts; will retry on the next control/query operation")
-        return false
     }
 
-    private suspend fun awaitResponse(channel: Channel<Unit>, timeoutMs: Long): Boolean {
-        return withTimeoutOrNull(timeoutMs) { channel.receive() } != null
+    private suspend fun initializeRfcomm(connectedSocket: BluetoothSocket) {
+        if (!writePacket(connectedSocket, OppoPackets.buildHandshake(), "handshake")) return
+        delay(150.milliseconds)
+        if (!writePacket(connectedSocket, OppoPackets.buildQueryProductId(), "query product id")) return
+        withTimeoutOrNull(2000) { productIdResponse.receive() }
+
+        if (!writePacket(connectedSocket, OppoPackets.buildQueryColorId(), "query color id")) return
+        if (!writePacket(connectedSocket, OppoPackets.buildQueryBroadcastCodes(), "query broadcast codes")) return
+        val broadcastCodes = withTimeoutOrNull(1500) { broadcastCodesResponse.receive() }
+        if (!broadcastCodes.isNullOrEmpty()) {
+            delay(100.milliseconds)
+            if (!writePacket(
+                    connectedSocket,
+                    OppoPackets.buildSubscribeBroadcast(broadcastCodes),
+                    "subscribe broadcast"
+                )
+            ) return
+        }
+
+        // Take the initial snapshot for every profile, including manual and unknown models.
+        sendStatusQueryPackets(connectedSocket)
     }
 
     private fun sendExternalPodsStatusBroadcast(action: String, fill: Intent.() -> Unit = {}) {
@@ -798,7 +775,12 @@ object RfcommController {
                 )
                 socket = connectedSocket
                 isRfcommConnected = true
+                productIdResponse.tryReceive()
+                broadcastCodesResponse.tryReceive()
                 startPacketReader(connectedSocket)
+                rfcommInitializationJob = CoroutineScope(Dispatchers.IO).launch {
+                    initializeRfcomm(connectedSocket)
+                }
                 Log.d(TAG, "RFCOMM connected: reason=$reason")
                 refreshPodsNotification()
                 true
@@ -811,6 +793,8 @@ object RfcommController {
     }
 
     private fun closeRfcommSocketLocked() {
+        rfcommInitializationJob?.cancel()
+        rfcommInitializationJob = null
         try {
             socket?.close()
         } catch (e: IOException) {
@@ -856,6 +840,7 @@ object RfcommController {
                     val bytesRead = inputStream.read(buffer)
                     if (bytesRead > 0) {
                         framer.append(buffer, bytesRead).forEach { packet ->
+                            if (!isActiveRfcommSocket(readerSocket)) return@launch
                             handleOppoPacket(packet)
                         }
                     } else if (bytesRead == -1) {
@@ -912,7 +897,6 @@ object RfcommController {
         val productId = ProductIdParser.parse(packet)
         if (productId != null) {
             Log.d(TAG, "Product id received: $productId")
-            productIdResponse.trySend(Unit)
             val context = mContext
             if (context != null) {
                 val resolved = runCatching {
@@ -929,11 +913,11 @@ object RfcommController {
                     broadcastResolvedProfile(resolved)
                     changeUIEqStatus()
                     Log.d(TAG, "Auto-identified as ${resolved.name} ($productId)")
-                    CoroutineScope(Dispatchers.IO).launch { sendStatusQueryPackets() }
                 } else {
                     Log.d(TAG, "Product id $productId not applied (not in auto mode or unknown model)")
                 }
             }
+            productIdResponse.trySend(Unit)
             return
         }
 
@@ -1019,11 +1003,7 @@ object RfcommController {
         val broadcastCodes = BroadcastCodesParser.parse(packet)
         if (broadcastCodes != null) {
             Log.d(TAG, "Broadcast codes received: $broadcastCodes")
-            broadcastCodesResponse.trySend(Unit)
-            CoroutineScope(Dispatchers.IO).launch {
-                delay(100.milliseconds)
-                sendPacketSafe(OppoPackets.buildSubscribeBroadcast(broadcastCodes), "subscribe broadcast")
-            }
+            broadcastCodesResponse.trySend(broadcastCodes)
             return
         }
 
@@ -1083,7 +1063,6 @@ object RfcommController {
 
     fun disconnectedPod(context: Context, device: BluetoothDevice) {
         isPodConnected = false
-        batteryPollJob?.cancel()
 
         synchronized(rfcommLock) {
             closeRfcommSocketLocked()
@@ -1101,6 +1080,7 @@ object RfcommController {
         }
 
         mShowedConnectedToast = false
+        currentBatteryParams = null
         lastKnownCaseBattery = 0
         lastKnownCaseCharging = false
         currentSpatialAudioMode = SpatialAudioMode.OFF
@@ -1121,8 +1101,7 @@ object RfcommController {
      * The replacement generation reconnects on the next Bluetooth state event.
      */
     fun shutdownForHotReload() {
-        batteryPollJob?.cancel()
-        batteryPollJob = null
+        isPodConnected = false
         synchronized(rfcommLock) {
             closeRfcommSocketLocked()
         }
@@ -1134,7 +1113,6 @@ object RfcommController {
         }
         scanToken = null
         routes = emptyList()
-        isPodConnected = false
         isRfcommConnected = false
         mContext = null
         MediaControl.mContext = null
@@ -1353,19 +1331,19 @@ object RfcommController {
         }
     }
 
-    private suspend fun sendStatusQueryPackets(allowReconnect: Boolean = false) {
-        if (!sendPacketSafe(activeProfile.packet(ProfileKeys.QUERY_STATUS), "query status", allowReconnect)) return
+    private suspend fun sendStatusQueryPackets(connectedSocket: BluetoothSocket) {
+        if (!writePacket(connectedSocket, activeProfile.packet(ProfileKeys.QUERY_STATUS), "query status")) return
         delay(50.milliseconds)
-        if (!sendPacketSafe(activeProfile.packet(ProfileKeys.QUERY_BATTERY), "query battery", allowReconnect)) return
+        if (!writePacket(connectedSocket, activeProfile.packet(ProfileKeys.QUERY_BATTERY), "query battery")) return
         delay(50.milliseconds)
-        if (!sendPacketSafe(activeProfile.packet(ProfileKeys.QUERY_ANC), "query ANC", allowReconnect)) return
+        if (!writePacket(connectedSocket, activeProfile.packet(ProfileKeys.QUERY_ANC), "query ANC")) return
         if (activeProfile.eqPresets.isNotEmpty()) {
             delay(50.milliseconds)
-            if (!sendPacketSafe(activeProfile.packet(ProfileKeys.QUERY_EQ), "query EQ", allowReconnect)) return
+            if (!writePacket(connectedSocket, activeProfile.packet(ProfileKeys.QUERY_EQ), "query EQ")) return
         }
         if (activeProfile.customEqVisible) {
             delay(50.milliseconds)
-            sendPacketSafe(activeProfile.packet(ProfileKeys.QUERY_EQ_ALL), "query all EQ presets", allowReconnect)
+            writePacket(connectedSocket, activeProfile.packet(ProfileKeys.QUERY_EQ_ALL), "query all EQ presets")
         }
     }
 
@@ -1374,7 +1352,12 @@ object RfcommController {
      */
     fun queryStatus(allowReconnect: Boolean = false) {
         CoroutineScope(Dispatchers.IO).launch {
-            sendStatusQueryPackets(allowReconnect)
+            if (allowReconnect && !connectRfcomm("refresh status")) return@launch
+            val connectedSocket = synchronized(rfcommLock) {
+                // The initialization already queries the status of a newly opened connection.
+                socket?.takeUnless { rfcommInitializationJob?.isActive == true }
+            } ?: return@launch
+            sendStatusQueryPackets(connectedSocket)
         }
     }
 

@@ -7,12 +7,13 @@ import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import moe.chenxy.oppopods.BuildConfig
 import moe.chenxy.oppopods.utils.miuiStrongToast.data.BatteryParams
 import moe.chenxy.oppopods.utils.miuiStrongToast.data.PodParams
@@ -27,7 +28,6 @@ import java.io.InputStream
 class AppRfcommController {
     companion object {
         private const val TAG = "OppoPods-AppRfcomm"
-        private const val BATTERY_POLL_INTERVAL_MS = 30_000L
     }
 
     enum class ConnectionState {
@@ -43,7 +43,7 @@ class AppRfcommController {
     private var lastGameModeStatusUpdateMs = 0L
     private var firstBatteryReceived = false
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var batteryPollJob: Job? = null
+    private val productIdResponse = Channel<Unit>(Channel.CONFLATED)
 
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState
@@ -158,9 +158,9 @@ class AppRfcommController {
         currentEqPresetId = -1
         _eqPresetId.value = -1
         firstBatteryReceived = false
+        productIdResponse.tryReceive()
         _deviceName.value = device.name ?: device.address
         _connectionState.value = ConnectionState.CONNECTING
-        batteryPollJob?.cancel()
 
         scope.launch {
             try {
@@ -178,28 +178,15 @@ class AppRfcommController {
                 // 先取 productId，命中白名单后 handlePacket 会重建 profile，
                 // 后续查询与控制即基于该机型的位图索引。
                 sendPacket(OppoPackets.buildQueryProductId())
-                delay(200)
+                withTimeoutOrNull(2000) { productIdResponse.receive() }
                 sendPacket(OppoPackets.buildQueryBroadcastCodes())
 
                 delay(300)
                 queryStatus()
-
-                startBatteryPolling()
             } catch (e: IOException) {
                 Log.e(TAG, "RFCOMM connect failed", e)
                 _connectionState.value = ConnectionState.ERROR
                 isConnected = false
-                batteryPollJob?.cancel()
-            }
-        }
-    }
-
-    private fun startBatteryPolling() {
-        batteryPollJob?.cancel()
-        batteryPollJob = scope.launch {
-            while (isConnected) {
-                delay(BATTERY_POLL_INTERVAL_MS)
-                if (isConnected) queryStatus()
             }
         }
     }
@@ -299,8 +286,8 @@ class AppRfcommController {
                 firstBatteryReceived = false
                 _identifiedModel.value = resolved.name
                 Log.d(TAG, "Auto-identified as ${resolved.name} ($productId)")
-                queryStatus()
             }
+            productIdResponse.trySend(Unit)
             return
         }
 
@@ -571,7 +558,6 @@ class AppRfcommController {
 
     fun disconnect() {
         isConnected = false
-        batteryPollJob?.cancel()
         try { socket?.close() } catch (_: IOException) {}
         socket = null
         _connectionState.value = ConnectionState.DISCONNECTED

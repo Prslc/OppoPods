@@ -172,18 +172,9 @@ private fun PopupContent(onMore: () -> Unit, onDone: () -> Unit) {
     }
 
     // Timeout fallback: show dialog even if no response within 500ms
-    // Periodic refresh: poll earbuds every 15s while popup is open
     LaunchedEffect(Unit) {
         delay(500)
         if (!showDialog.value) showDialog.value = true
-
-        while (true) {
-            delay(15_000)
-            context.sendBroadcast(Intent(OppoPodsAction.ACTION_REFRESH_STATUS).apply {
-                setPackage("com.android.bluetooth")
-                putExtra(OppoPodsAction.EXTRA_ALLOW_RFCOMM_RECONNECT, true)
-            })
-        }
     }
 
     fun setAncMode(mode: NoiseControlMode) {

@@ -51,13 +51,22 @@ object MiBluetoothToastHook : HookContext() {
     private var notificationReceiver: BroadcastReceiver? = null
     private var notificationReceiverContext: Context? = null
 
+    private data class ConnectionNotificationState(
+        val title: String,
+        val battery: BatteryParams,
+        val displayedBattery: BatteryParams,
+        val showAsIsland: Boolean,
+        val rfcommConnected: Boolean,
+        val colorId: Int,
+        val ancMode: Int,
+        val confirmedAncMode: Int?,
+        val adaptiveVisible: Boolean,
+    )
+
     override fun onHook() {
         var notificationSettings = NotificationSettings.fromPrefs(prefs)
-        val lastNotificationIslandStyle = mutableMapOf<String, Boolean>()
+        val postedNotifications = mutableMapOf<String, ConnectionNotificationState>()
         var lastNotificationDevice: BluetoothDevice? = null
-        var lastNotificationBatteryParams: BatteryParams? = null
-        var lastNotificationRfcommConnected: Boolean = true
-        var lastNotificationColorId = -1
         val confirmedModes = mutableMapOf<String, Int>()
 
         fun notificationTag(address: String): String {
@@ -87,11 +96,10 @@ object MiBluetoothToastHook : HookContext() {
                     }
                     .mapNotNull { it.tag }
                     .forEach { cancelNotificationByTag(notificationManager, it) }
-                lastNotificationIslandStyle.clear()
+                postedNotifications.clear()
                 knownBatteries.clear()
                 confirmedModes.clear()
                 lastNotificationDevice = null
-                lastNotificationBatteryParams = null
             } catch (e: Exception) {
                 Log.e("OppoPods", "Failed to cancel active Pod Notifications!", e)
             }
@@ -209,12 +217,37 @@ object MiBluetoothToastHook : HookContext() {
                 else ""
 
                 val contentText: String = caseBattStr + leftEar + rightEar
+                val adaptiveVisible = runCatching {
+                    DeviceProfileStore.resolveProfile(context, prefs)
+                }.getOrNull()?.adaptiveVisible == true
+                val state = ConnectionNotificationState(
+                    title = notificationTitle,
+                    battery = BatteryParams(
+                        batteryParams.left?.copy(rawStatus = 0),
+                        batteryParams.right?.copy(rawStatus = 0),
+                        batteryParams.case?.copy(rawStatus = 0),
+                    ),
+                    displayedBattery = BatteryParams(
+                        displayLeft?.copy(rawStatus = 0),
+                        displayRight?.copy(rawStatus = 0),
+                        displayCase?.copy(rawStatus = 0),
+                    ),
+                    showAsIsland = showNotificationAsIsland,
+                    rfcommConnected = rfcommConnected,
+                    colorId = colorId,
+                    ancMode = localAncMode,
+                    confirmedAncMode = confirmedModes[address],
+                    adaptiveVisible = adaptiveVisible,
+                )
+                val previousState = postedNotifications[address]
+                if (state == previousState) return
+
                 val notificationManager = context.getSystemService("notification") as NotificationManager
                 val activeNotificationTag = notificationTag(address)
-                val previousIslandStyle = lastNotificationIslandStyle[address]
                 cancelNotificationByTag(notificationManager, legacyIslandNotificationTag(address))
-                if (previousIslandStyle == true && !showNotificationAsIsland) {
+                if (previousState?.showAsIsland == true && !showNotificationAsIsland) {
                     cancelNotificationByTag(notificationManager, activeNotificationTag)
+                    postedNotifications.remove(address)
                 }
                 notificationManager.createNotificationChannel(
                     NotificationChannel(
@@ -313,9 +346,6 @@ object MiBluetoothToastHook : HookContext() {
                         stateParts.joinToString("  ")
                     )
 
-                    val adaptiveVisible = runCatching {
-                        DeviceProfileStore.resolveProfile(context, prefs)
-                    }.getOrNull()?.adaptiveVisible == true
                     big.setViewVisibility(
                         R.id.tv_notification_anc_adaptive,
                         if (adaptiveVisible) View.VISIBLE else View.GONE
@@ -327,7 +357,7 @@ object MiBluetoothToastHook : HookContext() {
                     segments += R.id.tv_notification_anc_off to 1
                     if (adaptiveVisible) segments += R.id.tv_notification_anc_adaptive to 4
                     for ((viewId, mode) in segments) {
-                        if (localAncMode == mode) {
+                        if (state.ancMode == mode) {
                             big.setInt(
                                 viewId,
                                 "setBackgroundResource",
@@ -443,7 +473,7 @@ object MiBluetoothToastHook : HookContext() {
                                     action = createAction("anc_mode_$mode", button)
                                     actionTitle = label
                                     clickWithCollapse = false
-                                    if (mode == confirmedModes[address]) {
+                                    if (mode == state.confirmedAncMode) {
                                         actionBgColor = "#0B6BD6"
                                         actionBgColorDark = actionBgColor
                                         actionTitleColor = "#FFFFFF"
@@ -484,7 +514,9 @@ object MiBluetoothToastHook : HookContext() {
                     .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                     .setWhen(0L)
                     .setTicker(notificationTitle)
-                    .setDefaults(-1)
+                    // HyperOS excludes ongoing notifications from lock-screen wakeups.
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
                     .setContentTitle(notificationTitle)
                     .setContentText(contentText)
                     .setContentIntent(pendingIntent)
@@ -493,6 +525,8 @@ object MiBluetoothToastHook : HookContext() {
                     .apply { focusExtras?.let { addExtras(it) } }
                     .addExtras(Bundle().apply {
                         putString("android.substName", moduleContext.getString(R.string.app_name))
+                        // HyperOS checks this extra before waking the screen for a notification.
+                        putBoolean("miui.focus.enableAlert", false)
                     })
                     .setVisibility(Notification.VISIBILITY_PUBLIC)
                 if (customViews != null) {
@@ -506,11 +540,8 @@ object MiBluetoothToastHook : HookContext() {
                     builder.build(),
                     SystemApisUtils.getUserAllUserHandle()
                 )
-                lastNotificationIslandStyle[address] = showNotificationAsIsland
+                postedNotifications[address] = state
                 lastNotificationDevice = bluetoothDevice
-                lastNotificationBatteryParams = batteryParams
-                lastNotificationRfcommConnected = rfcommConnected
-                lastNotificationColorId = colorId
             } catch (e: Exception) {
                 Log.e("OppoPods", "Failed to create Pod Notification", e)
             }
@@ -523,11 +554,10 @@ object MiBluetoothToastHook : HookContext() {
                     val notificationManager = context.getSystemService("notification") as NotificationManager
                     cancelNotificationByTag(notificationManager, notificationTag(address))
                     cancelNotificationByTag(notificationManager, legacyIslandNotificationTag(address))
-                    lastNotificationIslandStyle.remove(address)
+                    postedNotifications.remove(address)
                     knownBatteries.remove(address)
                     confirmedModes.remove(address)
-                    lastNotificationDevice = null
-                    lastNotificationBatteryParams = null
+                    if (lastNotificationDevice?.address == address) lastNotificationDevice = null
                 }
             } catch (e: Exception) {
                 Log.e("OppoPods", "Failed to cancel Pod Notification!", e)
@@ -592,35 +622,35 @@ object MiBluetoothToastHook : HookContext() {
                         localAncMode = mode
                         if (confirmedModes.put(address, mode) == mode) return
                         val lastDevice = lastNotificationDevice
-                        val lastBattery = lastNotificationBatteryParams
-                        if (lastDevice?.address == address && lastBattery != null) {
+                        val lastPosted = postedNotifications[address]
+                        if (lastDevice?.address == address && lastPosted != null) {
                             createPodsNotification(
                                 lastDevice,
                                 context,
-                                lastBattery,
-                                lastNotificationIslandStyle[address] == true,
-                                lastNotificationRfcommConnected,
-                                lastNotificationColorId
+                                lastPosted.battery,
+                                lastPosted.showAsIsland,
+                                lastPosted.rfcommConnected,
+                                lastPosted.colorId
                             )
                         }
                     } else if (p1?.action == OppoPodsAction.ACTION_NOTIFICATION_SETTINGS_CHANGED) {
                         syncNotificationSettings(context, p1)
                         val lastDevice = lastNotificationDevice
-                        val lastBatteryParams = lastNotificationBatteryParams
+                        val lastPosted = lastDevice?.address?.let(postedNotifications::get)
                         if (!notificationSettings.showConnectionNotification) {
                             if (lastDevice != null) {
                                 cancelNotification(lastDevice, context)
                             } else {
                                 cancelAllPodsNotifications(context)
                             }
-                        } else if (lastDevice != null && lastBatteryParams != null) {
+                        } else if (lastDevice != null && lastPosted != null) {
                             createPodsNotification(
                                 lastDevice,
                                 context,
-                                lastBatteryParams,
+                                lastPosted.battery,
                                 notificationSettings.showNotificationAsIsland,
-                                lastNotificationRfcommConnected,
-                                lastNotificationColorId
+                                lastPosted.rfcommConnected,
+                                lastPosted.colorId
                             )
                         }
                     } else if (p1?.action == OppoPodsAction.ACTION_CYCLE_ANC) {
