@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Resources
 import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
 import android.os.Bundle
@@ -18,6 +19,7 @@ import android.view.View
 import android.widget.RemoteViews
 import com.xzakota.hyper.notification.focus.FocusNotification
 import moe.chenxy.oppopods.pods.DeviceProfileStore
+import moe.chenxy.oppopods.pods.PodImageSlot
 import moe.chenxy.oppopods.utils.BatteryIconRes
 import moe.chenxy.oppopods.utils.FocusIslandUtil
 import moe.chenxy.oppopods.utils.SystemApisUtils
@@ -45,6 +47,7 @@ object MiBluetoothToastHook : HookContext() {
     private var localAncMode = 1
     // 每个地址最近一次有效电量（左/右/盒），部件断开或盒子取出后通知仍显示上次值
     private val knownBatteries = mutableMapOf<String, Array<PodParams?>>()
+    private val notificationReceiverLock = Any()
     private var notificationReceiver: BroadcastReceiver? = null
     private var notificationReceiverContext: Context? = null
 
@@ -54,6 +57,8 @@ object MiBluetoothToastHook : HookContext() {
         var lastNotificationDevice: BluetoothDevice? = null
         var lastNotificationBatteryParams: BatteryParams? = null
         var lastNotificationRfcommConnected: Boolean = true
+        var lastNotificationColorId = -1
+        val confirmedModes = mutableMapOf<String, Int>()
 
         fun notificationTag(address: String): String {
             return "$NOTIFICATION_TAG_PREFIX$address"
@@ -84,6 +89,7 @@ object MiBluetoothToastHook : HookContext() {
                     .forEach { cancelNotificationByTag(notificationManager, it) }
                 lastNotificationIslandStyle.clear()
                 knownBatteries.clear()
+                confirmedModes.clear()
                 lastNotificationDevice = null
                 lastNotificationBatteryParams = null
             } catch (e: Exception) {
@@ -153,8 +159,9 @@ object MiBluetoothToastHook : HookContext() {
             bluetoothDevice: BluetoothDevice?,
             context: Context,
             batteryParams: BatteryParams,
-            showNotificationAsIsland: Boolean = notificationSettings.showNotificationAsIsland,
-            rfcommConnected: Boolean = true
+            showNotificationAsIsland: Boolean,
+            rfcommConnected: Boolean,
+            colorId: Int
         ) {
             val miheadset_notification_Box = context.resources.getIdentifier("miheadset_notification_Box", "string", "com.xiaomi.bluetooth")
             val miheadset_notification_LeftEar = context.resources.getIdentifier("miheadset_notification_LeftEar", "string", "com.xiaomi.bluetooth")
@@ -219,10 +226,6 @@ object MiBluetoothToastHook : HookContext() {
                         setAllowBubbles(true)
                     }
                 )
-                // 循环切换降噪模式：降噪 → 自适应 → 通透 → 关，指定 package 确保广播路由到 com.android.bluetooth 进程
-                val ancCycleIntent = Intent(OppoPodsAction.ACTION_CYCLE_ANC)
-                ancCycleIntent.setPackage("com.android.bluetooth")
-                ancCycleIntent.setIdentifier("BTHeadset$address")
                 val moduleContext = context.createPackageContext(
                     "moe.chenxy.oppopods", Context.CONTEXT_IGNORE_SECURITY
                 )
@@ -362,16 +365,26 @@ object MiBluetoothToastHook : HookContext() {
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                 )
                 val focusExtras = if (showNotificationAsIsland) FocusNotification.buildV3 {
-                    val logo = createPicture("key_headset", headsetIcon)
+                    val leftIcon = FocusIslandUtil.loadEarbudIcon(
+                        context, moduleContext, PodImageSlot.ISLAND_LEFT, colorId
+                    )
+                    val rightIcon = FocusIslandUtil.loadEarbudIcon(
+                        context, moduleContext, PodImageSlot.ISLAND_RIGHT, colorId
+                    )
+                    val leftPic = leftIcon?.let { createPicture("key_left", it) }
+                    val rightPic = rightIcon?.let { createPicture("key_right", it) }
+                    val headerPic = (if (batteryParams.left?.isConnected == true) leftPic else rightPic)
+                        ?: leftPic ?: rightPic ?: createPicture("key_headset", headsetIcon)
+                    val leftBattery = displayLeft?.battery?.takeIf { rfcommConnected && it in 0..100 }
+                    val rightBattery = displayRight?.battery?.takeIf { rfcommConnected && it in 0..100 }
                     enableFloat = true
                     ticker = notificationTitle
                     updatable = true
-//                    tickerPic = logo
 
                     iconTextInfo {
                         animIconInfo{
                             type = 0
-                            src = logo
+                            src = headerPic
                         }
                         title = notificationTitle
                         content = contentText
@@ -384,30 +397,60 @@ object MiBluetoothToastHook : HookContext() {
                                 type = 1
                                 picInfo {
                                     type = 1
-                                    pic = logo
+                                    pic = leftPic ?: headerPic
+                                }
+                                textInfo {
+                                    frontTitle = "L"
+                                    title = leftBattery?.let { "$it%" } ?: "—"
                                 }
                             }
                             imageTextInfoRight {
                                 type = 2
+                                if (rightPic != null) {
+                                    picInfo {
+                                        type = 1
+                                        pic = rightPic
+                                    }
+                                }
                                 textInfo {
-                                    title = notificationTitle
-                                    content = contentText
+                                    frontTitle = "R"
+                                    title = rightBattery?.let { "$it%" } ?: "—"
                                 }
                             }
                         }
                     }
-
-
-                    textButton {
-                        addActionInfo {
-                            val ancLabel = moduleContext.getString(R.string.cycle_anc)
-                            val ancAction = Notification.Action.Builder(
-                                Icon.createWithResource(context, android.R.drawable.ic_lock_silent_mode),
-                                ancLabel,
-                                PendingIntent.getBroadcast(context, 1, ancCycleIntent, PENDING_INTENT_FLAGS)
-                            ).build()
-                            action = createAction("key_anc_cycle", ancAction)
-                            actionTitle = ancLabel
+                    if (rfcommConnected) {
+                        textButton {
+                            val modes = listOf(
+                                2 to R.string.noise_cancellation_title,
+                                3 to R.string.transparency_title,
+                                1 to R.string.off,
+                            )
+                            for ((mode, labelRes) in modes) {
+                                val label = moduleContext.getString(labelRes)
+                                val selectMode = Intent(OppoPodsAction.ACTION_ANC_SELECT).apply {
+                                    setPackage("com.android.bluetooth")
+                                    setIdentifier(activeNotificationTag)
+                                    putExtra("address", address)
+                                    putExtra("status", mode)
+                                    addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                                }
+                                val pending = PendingIntent.getBroadcast(
+                                    context, mode, selectMode, PENDING_INTENT_FLAGS
+                                )
+                                val button = Notification.Action.Builder(null, label, pending).build()
+                                addActionInfo {
+                                    action = createAction("anc_mode_$mode", button)
+                                    actionTitle = label
+                                    clickWithCollapse = false
+                                    if (mode == confirmedModes[address]) {
+                                        actionBgColor = "#0B6BD6"
+                                        actionBgColorDark = actionBgColor
+                                        actionTitleColor = "#FFFFFF"
+                                        actionTitleColorDark = actionTitleColor
+                                    }
+                                }
+                            }
                         }
                     }
                 } else null
@@ -423,12 +466,20 @@ object MiBluetoothToastHook : HookContext() {
                         val json = org.json.JSONObject(focusExtras.getString("miui.focus.param") ?: "{}")
                         val pv2 = json.optJSONObject("param_v2") ?: org.json.JSONObject()
                         pv2.put("aodTitle", aodTitle)
-                        pv2.put("aodPic", "key_headset")
+                        val picture = pv2.optJSONObject("iconTextInfo")
+                            ?.optJSONObject("animIconInfo")
+                            ?.optString("src")
+                        pv2.put("aodPic", picture)
                         json.put("param_v2", pv2)
                         focusExtras.putString("miui.focus.param", json.toString())
                     } catch (_: Exception) {}
                 }
-                val customViews = buildCustomViews()
+                val customViews = try {
+                    buildCustomViews()
+                } catch (e: Resources.NotFoundException) {
+                    Log.w("OppoPods", "Notification artwork resources unavailable", e)
+                    null
+                }
                 val builder = Notification.Builder(context, CONNECTION_CHANNEL_ID)
                     .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                     .setWhen(0L)
@@ -459,6 +510,7 @@ object MiBluetoothToastHook : HookContext() {
                 lastNotificationDevice = bluetoothDevice
                 lastNotificationBatteryParams = batteryParams
                 lastNotificationRfcommConnected = rfcommConnected
+                lastNotificationColorId = colorId
             } catch (e: Exception) {
                 Log.e("OppoPods", "Failed to create Pod Notification", e)
             }
@@ -473,6 +525,7 @@ object MiBluetoothToastHook : HookContext() {
                     cancelNotificationByTag(notificationManager, legacyIslandNotificationTag(address))
                     lastNotificationIslandStyle.remove(address)
                     knownBatteries.remove(address)
+                    confirmedModes.remove(address)
                     lastNotificationDevice = null
                     lastNotificationBatteryParams = null
                 }
@@ -482,8 +535,9 @@ object MiBluetoothToastHook : HookContext() {
         }
 
 
-        fun registerNotificationReceiver(context: Context) {
-            if (notificationReceiver != null) return
+        fun registerNotificationReceiver(baseContext: Context) = synchronized(notificationReceiverLock) {
+            if (notificationReceiver != null) return@synchronized
+            val context = baseContext.applicationContext ?: baseContext
             notificationSettings = loadNotificationSettings(context)
             cacheNotificationSettings(context, notificationSettings)
             if (!notificationSettings.showConnectionNotification) {
@@ -504,7 +558,8 @@ object MiBluetoothToastHook : HookContext() {
                         ) ?: return
                         FocusIslandUtil.showBatteryIsland(
                             context,
-                            batteryParams
+                            batteryParams,
+                            p1.getIntExtra(OppoPodsAction.EXTRA_COLOR_ID, -1)
                         )
                     } else if (p1?.action == "chen.action.oppopods.updatepodsnotification") {
                         val batteryParams = p1.getParcelableExtra("batteryParams", BatteryParams::class.java)
@@ -516,7 +571,8 @@ object MiBluetoothToastHook : HookContext() {
                                 context,
                                 batteryParams,
                                 settings.showNotificationAsIsland,
-                                p1.getBooleanExtra(OppoPodsAction.EXTRA_RFCOMM_CONNECTED, true)
+                                p1.getBooleanExtra(OppoPodsAction.EXTRA_RFCOMM_CONNECTED, true),
+                                p1.getIntExtra(OppoPodsAction.EXTRA_COLOR_ID, -1)
                             )
                         } else if (device != null) {
                             cancelNotification(device, context)
@@ -530,17 +586,21 @@ object MiBluetoothToastHook : HookContext() {
                         ) ?: return
                         cancelNotification(device, context)
                     } else if (p1?.action == OppoPodsAction.ACTION_PODS_ANC_CHANGED) {
-                        // 同步耳机实际 ANC 状态到本地缓存，确保下次循环切换时状态准确
-                        localAncMode = p1.getIntExtra("status", 1)
+                        val mode = p1.getIntExtra("status", 0)
+                        val address = p1.getStringExtra("address") ?: return
+                        if (mode !in 1..4) return
+                        localAncMode = mode
+                        if (confirmedModes.put(address, mode) == mode) return
                         val lastDevice = lastNotificationDevice
                         val lastBattery = lastNotificationBatteryParams
-                        if (lastDevice != null && lastBattery != null) {
+                        if (lastDevice?.address == address && lastBattery != null) {
                             createPodsNotification(
                                 lastDevice,
                                 context,
                                 lastBattery,
-                                notificationSettings.showNotificationAsIsland,
-                                lastNotificationRfcommConnected
+                                lastNotificationIslandStyle[address] == true,
+                                lastNotificationRfcommConnected,
+                                lastNotificationColorId
                             )
                         }
                     } else if (p1?.action == OppoPodsAction.ACTION_NOTIFICATION_SETTINGS_CHANGED) {
@@ -559,7 +619,8 @@ object MiBluetoothToastHook : HookContext() {
                                 context,
                                 lastBatteryParams,
                                 notificationSettings.showNotificationAsIsland,
-                                lastNotificationRfcommConnected
+                                lastNotificationRfcommConnected,
+                                lastNotificationColorId
                             )
                         }
                     } else if (p1?.action == OppoPodsAction.ACTION_CYCLE_ANC) {
@@ -594,7 +655,7 @@ object MiBluetoothToastHook : HookContext() {
             context.registerReceiver(broadcastReceiver, intentFilter,
                 Context.RECEIVER_EXPORTED)
             notificationReceiver = broadcastReceiver
-            notificationReceiverContext = context.applicationContext ?: context
+            notificationReceiverContext = context
         }
 
         hookConstructorAfter(findConstructorByParamCount("com.android.bluetooth.ble.app.MiuiBluetoothNotification", 2)) {
@@ -613,9 +674,10 @@ object MiBluetoothToastHook : HookContext() {
             .invoke(null) as? Context
     }.getOrNull()
 
-    override fun onHotReloading() {
+    override fun onHotReloading() = synchronized(notificationReceiverLock) {
         notificationReceiver?.let { receiver ->
             runCatching { notificationReceiverContext?.unregisterReceiver(receiver) }
+                .onFailure { Log.w("OppoPods", "Failed to unregister notification receiver", it) }
         }
         notificationReceiver = null
         notificationReceiverContext = null

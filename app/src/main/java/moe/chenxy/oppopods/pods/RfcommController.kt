@@ -287,7 +287,8 @@ object RfcommController {
             currentBatteryParams,
             mDevice,
             notificationSettings,
-            isRfcommConnected
+            isRfcommConnected,
+            currentColorId
         )
     }
 
@@ -364,7 +365,9 @@ object RfcommController {
             }
             OppoPodsAction.ACTION_ANC_SELECT -> {
                 val status = intent.getIntExtra("status", 0)
-                setANCMode(status)
+                val address = intent.getStringExtra("address")
+                if (address != null && (!isRfcommConnected || address != mDevice.address)) return
+                setANCMode(status, refreshMode = address != null)
             }
             OppoPodsAction.ACTION_REFRESH_STATUS -> {
                 val allowReconnect = intent.getBooleanExtra(
@@ -512,7 +515,8 @@ object RfcommController {
                 MiuiStrongToastUtil.showPodsBatteryToastByMiuiBt(
                     context,
                     batteryParams,
-                    notificationSettings
+                    notificationSettings,
+                    currentColorId
                 )
             }
             if (showConnectionPopupEnabled) {
@@ -525,7 +529,8 @@ object RfcommController {
                 batteryParams,
                 mDevice,
                 notificationSettings,
-                isRfcommConnected
+                isRfcommConnected,
+                currentColorId
             )
         } else {
             cancelPodsNotificationByMiuiBt(context, mDevice)
@@ -882,7 +887,10 @@ object RfcommController {
         val colorId = ColorIdParser.parse(packet)
         if (colorId != null) {
             Log.d(TAG, "Color id received: $colorId")
-            currentColorId = colorId
+            if (currentColorId != colorId) {
+                currentColorId = colorId
+                if (notificationIslandStyleEnabled) refreshPodsNotification()
+            }
             return
         }
 
@@ -1321,13 +1329,20 @@ object RfcommController {
         setANCMode(next)
     }
 
-    fun setANCMode(mode: Int) {
+    fun setANCMode(mode: Int, refreshMode: Boolean = false) {
         Log.d(TAG, "setANCMode: $mode")
         currentAnc = mode  // 乐观更新，与 AppRfcommController 保持一致
         if (mode !in 1..4) return
         val packet = activeProfile.ancPacket(mode)
         CoroutineScope(Dispatchers.IO).launch {
-            sendPacketSafe(packet, "set ANC mode")
+            if (sendPacketSafe(packet, "set ANC mode") && refreshMode) {
+                delay(50.milliseconds)
+                sendPacketSafe(
+                    activeProfile.packet(ProfileKeys.QUERY_ANC),
+                    "confirm ANC mode",
+                    allowReconnect = false
+                )
+            }
         }
     }
 

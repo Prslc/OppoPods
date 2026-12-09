@@ -8,6 +8,9 @@ import android.content.Context
 import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.drawable.Icon
 import android.os.Handler
 import android.os.Looper
@@ -30,7 +33,8 @@ object FocusIslandUtil {
 
     fun showBatteryIsland(
         context: Context,
-        batteryParams: BatteryParams
+        batteryParams: BatteryParams,
+        colorId: Int
     ): Boolean {
         try {
             val leftConnected = batteryParams.left?.isConnected == true
@@ -46,22 +50,10 @@ object FocusIslandUtil {
             val moduleContext = context.createPackageContext(
                 MODULE_PACKAGE, Context.CONTEXT_IGNORE_SECURITY
             )
-            // 优先用用户自定义的岛图（经 ContentProvider 跨进程读取）；缺省回退模块内置资源。
-            // 内置资源按名字解析（而非编译期 R 常量），避免模块更新后资源 ID 移位取到错图；
-            // release 的 resopt 会折叠资源名，查找失败时回退到编译期 R 常量。
-            val leftBitmap = loadCustomBitmap(context, PodImageSlot.ISLAND_LEFT)
-                ?: moduleContext.resources.decodeModuleBitmap("img_left", R.drawable.img_left)
-            val rightBitmap = loadCustomBitmap(context, PodImageSlot.ISLAND_RIGHT)
-                ?: moduleContext.resources.decodeModuleBitmap("img_right", R.drawable.img_right)
-
-            if (leftBitmap == null || rightBitmap == null) {
-                Log.e(TAG, "Failed to decode earphone icon bitmaps")
-                return false
-            }
-
-            // 使用 createWithBitmap 直接嵌入图片数据，SystemUI 无需再访问模块资源
-            val leftIcon = Icon.createWithBitmap(leftBitmap)
-            val rightIcon = Icon.createWithBitmap(rightBitmap)
+            val leftIcon = loadEarbudIcon(context, moduleContext, PodImageSlot.ISLAND_LEFT, colorId)
+                ?: return false
+            val rightIcon = loadEarbudIcon(context, moduleContext, PodImageSlot.ISLAND_RIGHT, colorId)
+                ?: return false
 
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(
@@ -140,6 +132,42 @@ object FocusIslandUtil {
             Log.e(TAG, "Failed to show Focus Island", e)
             return false
         }
+    }
+
+    fun loadEarbudIcon(
+        context: Context,
+        moduleContext: Context,
+        slot: PodImageSlot,
+        colorId: Int
+    ): Icon? {
+        val resource = when (slot) {
+            PodImageSlot.ISLAND_LEFT -> if (colorId == 1) {
+                "img_left_white" to R.drawable.img_left_white
+            } else {
+                "img_left" to R.drawable.img_left
+            }
+            PodImageSlot.ISLAND_RIGHT -> if (colorId == 1) {
+                "img_right_white" to R.drawable.img_right_white
+            } else {
+                "img_right" to R.drawable.img_right
+            }
+            else -> return null
+        }
+        val source = loadCustomBitmap(context, slot)
+            ?: moduleContext.resources.decodeModuleBitmap(resource.first, resource.second)
+            ?: return null
+        // 岛内图标是方形且会居中裁剪。先保留完整耳机轮廓，也避免发送原尺寸位图。
+        val size = 128
+        val scale = size.toFloat() / maxOf(source.width, source.height)
+        val width = source.width * scale
+        val height = source.height * scale
+        val left = (size - width) / 2
+        val top = (size - height) / 2
+        val icon = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        Canvas(icon).drawBitmap(
+            source, null, RectF(left, top, left + width, top + height), Paint(Paint.FILTER_BITMAP_FLAG)
+        )
+        return Icon.createWithBitmap(icon)
     }
 
     /** 经 ContentProvider 读取用户自定义岛图（跨进程）；未设置则返回 null 由调用方回退内置资源。 */

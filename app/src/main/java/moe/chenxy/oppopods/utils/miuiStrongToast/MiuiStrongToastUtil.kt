@@ -104,10 +104,12 @@ object MiuiStrongToastUtil {
     fun showPodsBatteryToastByMiuiBt(
         context: Context,
         batteryParams: BatteryParams,
-        notificationSettings: NotificationSettings = NotificationSettings()
+        notificationSettings: NotificationSettings,
+        colorId: Int
     ) {
         val intent = Intent("chen.action.oppopods.sendstrongtoast")
         intent.putExtra("batteryParams", batteryParams)
+        intent.putExtra(OppoPodsAction.EXTRA_COLOR_ID, colorId)
         notificationSettings.putExtras(intent)
         intent.`package` = "com.xiaomi.bluetooth"
         context.sendBroadcast(intent)
@@ -117,14 +119,16 @@ object MiuiStrongToastUtil {
         context: Context,
         batteryParams: BatteryParams,
         device: BluetoothDevice,
-        notificationSettings: NotificationSettings = NotificationSettings(),
-        rfcommConnected: Boolean = true
+        notificationSettings: NotificationSettings,
+        rfcommConnected: Boolean,
+        colorId: Int
     ) {
         val intent = Intent("chen.action.oppopods.updatepodsnotification")
         intent.putExtra("batteryParams", batteryParams)
         intent.putExtra("device", device)
         notificationSettings.putExtras(intent)
         intent.putExtra(OppoPodsAction.EXTRA_RFCOMM_CONNECTED, rfcommConnected)
+        intent.putExtra(OppoPodsAction.EXTRA_COLOR_ID, colorId)
         intent.`package` = "com.xiaomi.bluetooth"
         context.sendBroadcast(intent)
     }
