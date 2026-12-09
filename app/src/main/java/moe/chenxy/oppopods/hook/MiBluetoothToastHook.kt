@@ -582,6 +582,10 @@ object MiBluetoothToastHook : HookContext() {
                             Log.d("OppoPods", "Temporary battery island suppressed by settings")
                             return
                         }
+                        if (settings.showNotificationAsIsland) {
+                            Log.d("OppoPods", "Connection notification already provides the battery island")
+                            return
+                        }
                         val batteryParams = p1.getParcelableExtra(
                             "batteryParams",
                             BatteryParams::class.java
