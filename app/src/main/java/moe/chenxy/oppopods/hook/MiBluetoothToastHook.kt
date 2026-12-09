@@ -405,8 +405,9 @@ object MiBluetoothToastHook : HookContext() {
                     val rightPic = rightIcon?.let { createPicture("key_right", it) }
                     val headerPic = (if (batteryParams.left?.isConnected == true) leftPic else rightPic)
                         ?: leftPic ?: rightPic ?: createPicture("key_headset", headsetIcon)
-                    val leftBattery = displayLeft?.battery?.takeIf { rfcommConnected && it in 0..100 }
-                    val rightBattery = displayRight?.battery?.takeIf { rfcommConnected && it in 0..100 }
+                    val lowestBattery = listOfNotNull(batteryParams.left, batteryParams.right)
+                        .filter { rfcommConnected && it.isConnected && it.battery in 0..100 }
+                        .minOfOrNull { it.battery }
                     enableFloat = true
                     ticker = notificationTitle
                     updatable = true
@@ -427,24 +428,13 @@ object MiBluetoothToastHook : HookContext() {
                                 type = 1
                                 picInfo {
                                     type = 1
-                                    pic = leftPic ?: headerPic
-                                }
-                                textInfo {
-                                    frontTitle = "L"
-                                    title = leftBattery?.let { "$it%" } ?: "—"
+                                    pic = headerPic
                                 }
                             }
                             imageTextInfoRight {
-                                type = 2
-                                if (rightPic != null) {
-                                    picInfo {
-                                        type = 1
-                                        pic = rightPic
-                                    }
-                                }
+                                type = 4
                                 textInfo {
-                                    frontTitle = "R"
-                                    title = rightBattery?.let { "$it%" } ?: "—"
+                                    title = lowestBattery?.let { "$it%" } ?: "—"
                                 }
                             }
                         }
